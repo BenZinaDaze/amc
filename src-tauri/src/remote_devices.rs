@@ -426,27 +426,76 @@ impl russh::client::Handler for HostKeyHandler {
     }
 }
 
-/// 从 SFTP 流式下载一个远程文件到本地。
+/// SFTP 下载参数。russh-sftp 的单请求超时从请求「发出」起算，而它会把
+/// 16 个读请求一次排进队列、由服务端串行应答——队尾请求要等整个在途
+/// 窗口传完才轮得到。默认 16 × 255KiB ÷ 10s，链路低于 ~418KB/s 就必然
+/// 超时（弱 Wi-Fi 实测 183–371KB/s，只下到第 10~13 块就断）。块长压到
+/// 64KiB（在途 1MiB，局域网吞吐不受影响）、超时放宽到 60s 后，能扛住
+/// 的链路下限降到 ~17KB/s；链路真断了仍有 russh 的 inactivity_timeout
+/// （30s）兜底，不会干等满 60s。
+fn sftp_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_packet_len: 64 * 1024,
+        request_timeout_secs: 60,
+        ..Default::default()
+    }
+}
+
+/// `download_file` 的失败：`NotFound` 是远程没有这个文件，其余原因（超
+/// 时、权限、连接中断）都是 `Failed`。
+#[derive(Debug)]
+enum DownloadError {
+    NotFound,
+    Failed(String),
+}
+
+impl DownloadError {
+    /// 主库下载失败的文案。只有远程真的没有这个文件才提示去确认 ZCode
+    /// 安装——超时之类的网络问题不能被说成「未找到」。
+    fn main_db_message(&self, remote_db: &str) -> String {
+        match self {
+            Self::NotFound => format!(
+                "远程设备上未找到 ~/.zcode 数据库（{remote_db}）；请确认远程已安装并使用过 ZCode"
+            ),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+/// 从 SFTP 流式下载一个远程文件到本地；失败不留半截文件。
 async fn download_file(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     local: &Path,
-) -> Result<()> {
+) -> Result<(), DownloadError> {
     let mut remote_file = sftp
         .open(remote.to_owned())
         .await
-        .map_err(|e| format!("打开远程文件 {remote} 失败: {e}"))?;
+        .map_err(|error| match error {
+            russh_sftp::client::error::Error::Status(status)
+                if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+            {
+                DownloadError::NotFound
+            }
+            other => DownloadError::Failed(format!("打开远程文件 {remote} 失败: {other}")),
+        })?;
     if let Some(parent) = local.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("创建快照目录 {} 失败: {e}", parent.display()))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            DownloadError::Failed(format!("创建快照目录 {} 失败: {e}", parent.display()))
+        })?;
     }
-    let mut out = tokio::fs::File::create(local)
-        .await
-        .map_err(|e| format!("创建快照文件 {} 失败: {e}", local.display()))?;
-    tokio::io::copy(&mut remote_file, &mut out)
-        .await
-        .map_err(|e| format!("下载 {remote} 失败: {e}"))?;
+    let mut out = tokio::fs::File::create(local).await.map_err(|e| {
+        DownloadError::Failed(format!("创建快照文件 {} 失败: {e}", local.display()))
+    })?;
+    if let Err(error) = tokio::io::copy(&mut remote_file, &mut out).await {
+        let _ = tokio::fs::remove_file(local).await;
+        return Err(DownloadError::Failed(match error.kind() {
+            std::io::ErrorKind::TimedOut => {
+                format!("下载 {remote} 失败: 请求超时，链路过慢或中途中断，请检查网络后重试")
+            }
+            _ => format!("下载 {remote} 失败: {error}"),
+        }));
+    }
     Ok(())
 }
 
@@ -522,9 +571,10 @@ pub async fn sync_device(data_dir: &Path, id: &str) -> Result<RemoteSyncResult> 
         .request_subsystem(true, "sftp")
         .await
         .map_err(|e| format!("请求 SFTP 子系统失败: {e}"))?;
-    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| format!("建立 SFTP 会话失败: {e}"))?;
+    let sftp =
+        russh_sftp::client::SftpSession::new_with_config(channel.into_stream(), sftp_config())
+            .await
+            .map_err(|e| format!("建立 SFTP 会话失败: {e}"))?;
     let home = sftp
         .canonicalize(".")
         .await
@@ -537,9 +587,7 @@ pub async fn sync_device(data_dir: &Path, id: &str) -> Result<RemoteSyncResult> 
     // 上一轮的 WAL 套在新的 db 上。
     download_file(&sftp, &remote_db, &local_db)
         .await
-        .map_err(|error| {
-            format!("远程设备上未找到 ~/.zcode 数据库（{error}）；请确认远程已安装并使用过 ZCode")
-        })?;
+        .map_err(|error| error.main_db_message(&remote_db))?;
     for suffix in ["-wal", "-shm"] {
         let local_side = snapshot_dir.join(format!("db.sqlite{suffix}"));
         let _ = fs::remove_file(&local_side);
@@ -582,7 +630,9 @@ pub async fn sync_device(data_dir: &Path, id: &str) -> Result<RemoteSyncResult> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh_sftp::protocol::{Data, FileAttributes, Handle, OpenFlags, StatusCode};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("amc-remote-devices-{name}"));
@@ -812,6 +862,175 @@ mod tests {
             std::task::Poll::Ready(output) => output,
             std::task::Poll::Pending => panic!("失败路径不应挂起"),
         }
+    }
+
+    // ---- 下载：进程内假 SFTP 服务端 + 暂停的虚拟时钟 ----
+
+    /// 进程内假 SFTP 服务端：一份名为 `db` 的只读文件，请求串行处理（与
+    /// OpenSSH sftp-server 一致）。`delay` 是每块数据的往返延迟，模拟链路
+    /// 带宽；`stall_from` 起的读请求永不回复，模拟链路中断。
+    struct FakeSftp {
+        content: Arc<Vec<u8>>,
+        delay: Duration,
+        stall_from: Option<u64>,
+        largest_read: Arc<AtomicU32>,
+    }
+
+    impl russh_sftp::server::Handler for FakeSftp {
+        type Error = russh_sftp::server::StatusReply;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported.into()
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            _pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            if filename == "db" {
+                Ok(Handle {
+                    id,
+                    handle: filename,
+                })
+            } else {
+                Err(StatusCode::NoSuchFile.into())
+            }
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            _handle: String,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, Self::Error> {
+            if self.stall_from.is_some_and(|from| offset >= from) {
+                return std::future::pending().await;
+            }
+            self.largest_read
+                .fetch_max(len, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(self.delay).await;
+            let end = (offset + u64::from(len)).min(self.content.len() as u64) as usize;
+            match self.content.get(offset as usize..end) {
+                Some(data) if !data.is_empty() => Ok(Data {
+                    id,
+                    data: data.to_vec(),
+                }),
+                _ => Err(StatusCode::Eof.into()),
+            }
+        }
+    }
+
+    /// 暂停的虚拟时钟：假服务端 sleep 出来的几十秒传输瞬间跑完，而超时
+    /// 计时照常生效。
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
+    /// 起一对进程内 SFTP 连接，返回客户端会话与服务端见过的最大读块长。
+    async fn fake_sftp(
+        content: Vec<u8>,
+        delay: Duration,
+        stall_from: Option<u64>,
+        config: russh_sftp::client::Config,
+    ) -> (russh_sftp::client::SftpSession, Arc<AtomicU32>) {
+        let largest_read = Arc::new(AtomicU32::new(0));
+        let (client, service) = tokio::io::duplex(64 * 1024);
+        // `run` 本身是 async：await 只等到内部任务被 spawn 出来。
+        russh_sftp::server::run(
+            service,
+            FakeSftp {
+                content: Arc::new(content),
+                delay,
+                stall_from,
+                largest_read: largest_read.clone(),
+            },
+        )
+        .await;
+        let session = russh_sftp::client::SftpSession::new_with_config(client, config)
+            .await
+            .unwrap();
+        (session, largest_read)
+    }
+
+    /// 弱网回归（casbot 的 Wi-Fi 实测量级）：~300KB/s 的链路上必须能下完。
+    /// 对照组先钉住病因——russh-sftp 默认参数在这条链路上会超时：单请求
+    /// 超时从「发出」起算，16 × 255KiB 的在途队列要 ~14s 才排得完，远超
+    /// 默认的 10s。依赖升级后若对照组不再失败，说明超时语义变了，请重新
+    /// 评估 `sftp_config` 的常量。
+    #[test]
+    fn download_survives_slow_link() {
+        // 每块的往返延迟 = 块长 ÷ 链路带宽。
+        let per_chunk = |chunk: u32| Duration::from_secs_f64(f64::from(chunk) / 300_000.0);
+        let content = vec![0x5a; 4 << 20];
+        let dir = temp_dir("slow-link");
+        let local = dir.join("db.sqlite");
+        paused_runtime().block_on(async {
+            let (default, _) = fake_sftp(
+                content.clone(),
+                per_chunk(261_120),
+                None,
+                Default::default(),
+            )
+            .await;
+            let error = download_file(&default, "db", &local).await.unwrap_err();
+            assert!(
+                matches!(error, DownloadError::Failed(ref message) if message.contains("超时")),
+                "默认参数在弱网下应超时: {error:?}"
+            );
+
+            let config = sftp_config();
+            let packet_limit = config.max_packet_len;
+            let (tuned, largest_read) =
+                fake_sftp(content.clone(), per_chunk(packet_limit), None, config).await;
+            download_file(&tuned, "db", &local).await.unwrap();
+            assert_eq!(fs::read(&local).unwrap(), content);
+            // 块长确实压到了 max_packet_len 以内，在途量才是 16 × 64KiB。
+            assert!(
+                largest_read.load(AtomicOrdering::Relaxed) < packet_limit,
+                "服务端见到的最大读块长应小于 {}",
+                packet_limit
+            );
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 失败要报准：链路中断（请求超时）不能被说成「未找到数据库」，只有
+    /// 远程确实没有这个文件才提示去确认 ZCode；失败后也不留半截快照。
+    #[test]
+    fn download_failure_is_reported_accurately() {
+        let dir = temp_dir("download-errors");
+        let local = dir.join("db.sqlite");
+        paused_runtime().block_on(async {
+            let (sftp, _) =
+                fake_sftp(vec![0x5a; 1 << 20], Duration::ZERO, None, sftp_config()).await;
+            let missing = download_file(&sftp, "absent", &local).await.unwrap_err();
+            assert!(matches!(missing, DownloadError::NotFound), "{missing:?}");
+            assert!(missing
+                .main_db_message("/home/u/.zcode/cli/db/db.sqlite")
+                .contains("未找到"));
+
+            let (sftp, _) = fake_sftp(
+                vec![0x5a; 1 << 20],
+                Duration::ZERO,
+                Some(300_000),
+                sftp_config(),
+            )
+            .await;
+            let stalled = download_file(&sftp, "db", &local).await.unwrap_err();
+            let message = stalled.main_db_message("/home/u/.zcode/cli/db/db.sqlite");
+            assert!(message.contains("超时"), "{message}");
+            assert!(!message.contains("未找到"), "{message}");
+            assert!(!local.exists(), "失败后不应残留半截快照");
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// 真机冒烟：读取当前机器上真实的 zcode setting.json（未安装 zcode

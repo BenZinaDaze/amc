@@ -40,6 +40,8 @@ tokio = { version = "1", features = ["time", "fs", "io-util", "rt"] }
 [dev-dependencies]
 filetime = "0.2"
 parking_lot = "0.12"
+# test-util 的暂停时钟：假 SFTP 服务端用 sleep 模拟弱网，几十秒的传输瞬间跑完。
+tokio = { version = "1", features = ["test-util"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
