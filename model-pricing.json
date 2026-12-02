@@ -1,7 +1,7 @@
 {
   "version": 2,
   "units": "USD per 1M tokens; tiers override rates once prompt tokens (input+cache) exceed above_tokens",
-  "updated": "2026-10-03",
+  "updated": "2026-12-02",
   "models": {
     "claude-3-7-sonnet-20250219": {
       "cache_write": 3.75,
@@ -485,6 +485,11 @@
       "cache_read": 0.075,
       "input": 0.37,
       "output": 1.25
+    },
+    "glm-5.4": {
+      "cache_read": 0.26,
+      "input": 1.4,
+      "output": 4.4
     },
     "gpt-3.5-turbo": {
       "output": 1.5,
